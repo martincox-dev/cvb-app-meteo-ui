@@ -1,3 +1,4 @@
+import { sendAndVerify } from "./wa-delivery.mjs";
 import fs from "node:fs";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -111,68 +112,9 @@ client.on("ready", async () => {
   const results = [];
   try {
     for (const groupId of GROUP_IDS) {
-      // NINGÚN valor devuelto por la librería es fiable como criterio de éxito:
-      // - ack no confirmado con el móvil sin cobertura (incidente 2026-07-15)
-      // - sendMessage devuelve Message vacío con id=undefined aunque el
-      //   mensaje SÍ sale (incidente 2026-07-18, wweb.js 1.34 vs WA Web actual)
-      // Éxito = verificar en el propio chat que nuestro mensaje está ahí.
-      const started = Math.floor(Date.now() / 1000);
-      let sent = null;
-      let sendError = null;
-      try {
-        sent = await client.sendMessage(groupId, MESSAGE);
-      } catch (e) {
-        sendError = e;
-      }
-      let messageId = sent?.id?._serialized || null;
-      let ack = sent?.ack ?? 0;
-      let verified = Boolean(messageId && ack >= 1);
-      // Igualdad sobre texto normalizado: inmune a \r\n y espacios fantasma que
-      // WhatsApp pueda introducir, pero SIN relajar a prefijos/fragmentos — un
-      // aviso anterior en el historial nunca debe verificar un envío nuevo.
-      const normText = (s) => String(s || "").replace(/\s+/g, " ").trim();
-      const targetText = normText(MESSAGE);
-      for (let i = 0; i < 6 && !verified; i++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        try {
-          const chat = await client.getChatById(groupId);
-          const recent = await chat.fetchMessages({ limit: 10 });
-          // Margen amplio: un desfase de reloj no puede ocultar el mensaje recién
-          // enviado, porque se reintentaría y llegaría repetido al grupo.
-          const hit = recent.find((m) => m.fromMe && m.timestamp >= started - 600 &&
-            (!messageId || m.id?._serialized === messageId) && normText(m.body) === targetText);
-          if (hit) {
-            verified = hit.ack >= 1;
-            sendError = null; // Ya aparece en el chat. No repetir si falta ACK.
-            messageId = hit.id?._serialized || messageId;
-            ack = hit.ack ?? ack;
-          }
-        } catch {
-          // seguimos intentando verificar
-        }
-      }
-      if (sendError && !verified) console.error(`sendMessage lanzó error en ${groupId}:`, sendError?.message || sendError);
-      if (!verified) {
-        // Diagnóstico: qué hay realmente en el chat para comparar con lo esperado
-        try {
-          const chat = await client.getChatById(groupId);
-          const recent = await chat.fetchMessages({ limit: 6 });
-          const mine = recent.filter((m) => m.fromMe).map((m) => normText(m.body).slice(0, 90));
-          console.error(`no verificado en ${groupId} · esperado[0..90]=${JSON.stringify(targetText.slice(0, 90))} · fromMe recientes=${JSON.stringify(mine)}`);
-        } catch (e) {
-          console.error(`no verificado en ${groupId} y el dump de chat falló:`, e?.message || e);
-        }
-      }
-      const status = verified ? "confirmed" : (sendError ? "failed" : "unconfirmed");
-      results.push({
-        groupId,
-        messageId,
-        ack,
-        verified,
-        status,
-        error: sendError ? String(sendError?.message || sendError) : null,
-      });
-      console.log(`Enviado ${groupId} estado=${status} verificado=${verified} ack=${ack} id=${messageId}`);
+      const result = await sendAndVerify(client, groupId, MESSAGE);
+      results.push(result);
+      console.log("WA", result.status, "verificado=" + result.verified, "ack=" + result.ack);
     }
     await client.destroy();
     console.log(`WA_SEND_RESULT ${JSON.stringify({ results })}`);
