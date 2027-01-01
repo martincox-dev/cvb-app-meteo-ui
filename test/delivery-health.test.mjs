@@ -56,3 +56,26 @@ test("Agotado solo avisa una vez incluso tras reiniciar", async () => {
   }
   assert.equal(count,1);
 });
+
+function hijo(lines, code) {
+  return () => {
+    const child = Object.assign(new EventEmitter(), {stdout:new EventEmitter(),stderr:new EventEmitter()});
+    queueMicrotask(() => {
+      for (const line of lines) child.stdout.emit("data", line + "\n");
+      child.emit("close", code);
+    });
+    return child;
+  };
+}
+
+test("Lo que pudo salir no se reintenta aunque el hijo acabe mal", async () => {
+  const ok = 'WA_SEND_RESULT {"results":[{"groupId":"test","status":"confirmed"}]}';
+  assert.equal((await doSendAlertToGroups("test", "t", hijo(["WA_SEND_STARTED test", ok], 4))).results[0].status, "confirmed");
+  assert.equal((await doSendAlertToGroups("test", "t", hijo(["WA_SEND_STARTED test"], 4))).results[0].status, "unconfirmed");
+});
+
+test("Un fallo anterior al envío o comprobado sí se reintenta", async () => {
+  await assert.rejects(doSendAlertToGroups("test", "t", hijo([], 5)));
+  const ko = 'WA_SEND_RESULT {"results":[{"groupId":"test","status":"failed"}]}';
+  await assert.rejects(doSendAlertToGroups("test", "t", hijo(["WA_SEND_STARTED test", ko], 2)));
+});

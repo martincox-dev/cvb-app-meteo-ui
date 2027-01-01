@@ -9,17 +9,18 @@ const msg = {fromMe:true, to:group, timestamp:Date.now()/1000, body:"test", id:{
 test("La dependencia normaliza el identificador real del chat sin abrir WhatsApp",()=>{
   assert.equal(new Chat({}, {id:{$1:group}}).id._serialized,group);
 });
-for (const mode of ["early","late","chat","other","wrong-id","timeout","missing","failed"]) {
+for (const mode of ["early","late","chat","other","wrong-id","timeout","missing","failed","error-unreadable"]) {
   test("WhatsApp simulado " + mode, async()=>{
     const client = new EventEmitter();
     let calls=0;
     client.sendMessage=async()=>{
       calls++;
-      if(mode==="failed") throw Error();
+      if(mode==="failed" || mode==="error-unreadable") throw Error();
       if(mode==="early") client.emit("message_ack",msg,1);
       return mode==="missing" || mode==="chat" ? undefined : msg;
     };
     client.getChatById=async()=> {
+      if(mode==="failed") return {id:{$1:group}, fetchMessages:async()=>[]};
       if(mode!=="chat") throw Error("r");
       return {id:{$1:group}, fetchMessages:async()=>[{...msg,ack:2}]};
     };
@@ -30,6 +31,6 @@ for (const mode of ["early","late","chat","other","wrong-id","timeout","missing"
     });
     assert.equal(calls,1);
     assert.equal(client.listenerCount("message_ack"),0);
-    assert.equal(result.status,mode==="failed"?"failed":["wrong-id","other","timeout"].includes(mode)?"unconfirmed":"confirmed");
+    assert.equal(result.status,mode==="failed"?"failed":["wrong-id","other","timeout","error-unreadable"].includes(mode)?"unconfirmed":"confirmed");
   });
 }

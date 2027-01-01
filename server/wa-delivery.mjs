@@ -4,7 +4,7 @@ const serialized = id => typeof id === "string" ? id : id?._serialized || id?.$1
 export async function sendAndVerify(client, groupId, text, wait = ms => new Promise(r => setTimeout(r, ms))) {
   const started = Math.floor(Date.now()/1000);
   const target = normalize(text);
-  let messageId = null, ack = 0, sendError = null, observed = false;
+  let messageId = null, ack = 0, sendError = null, observed = false, chatRead = false;
   const events = new Map();
   const matches = m => m?.fromMe && m.timestamp >= started - 600 && normalize(m.body) === target;
   function onAck(m, value) {
@@ -39,6 +39,7 @@ export async function sendAndVerify(client, groupId, text, wait = ms => new Prom
         }
         phase = "fetchMessages";
         const recent = await chat.fetchMessages({ limit: 10 });
+        chatRead = true;
         const hit = recent.find(m => matches(m) && (!messageId || serialized(m.id) === messageId));
         if (hit) {
           observed = true;
@@ -50,7 +51,8 @@ export async function sendAndVerify(client, groupId, text, wait = ms => new Prom
       }
     }
     const verified = reconcile();
-    const status = verified ? "confirmed" : sendError && !observed && !messageId && !events.size ? "failed" : "unconfirmed";
+    // "failed" se reintenta: solo si el chat se pudo leer y el mensaje no está.
+    const status = verified ? "confirmed" : sendError && chatRead && !observed && !messageId && !events.size ? "failed" : "unconfirmed";
     if (!verified) console.error("WA verification", status, [...failures], "ack", ack, "events", events.size);
     return {groupId, messageId, ack, verified, status, error: status === "failed" ? "sendMessage failed" : null};
   } finally {

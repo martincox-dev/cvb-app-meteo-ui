@@ -1217,6 +1217,7 @@ export async function doSendAlertToGroups(groupIds, text, launch = spawn) {
   return new Promise((resolve, reject) => {
     let parsedResult = null;
     let stdout = "";
+    const started = new Set();
     // detached => own process group, so the timeout kill reaches Chromium too
     const child = launch("npm", ["run", "wa:send:groups"], {
       cwd: root,
@@ -1239,6 +1240,7 @@ export async function doSendAlertToGroups(groupIds, text, launch = spawn) {
       const lines = stdout.split(/\r?\n/);
       stdout = lines.pop() ?? "";
       for (const line of lines) {
+        if (line.startsWith("WA_SEND_STARTED ")) started.add(line.slice("WA_SEND_STARTED ".length).trim());
         if (!line.startsWith(WA_SEND_RESULT_PREFIX)) continue;
         try {
           parsedResult = JSON.parse(line.slice(WA_SEND_RESULT_PREFIX.length));
@@ -1254,7 +1256,6 @@ export async function doSendAlertToGroups(groupIds, text, launch = spawn) {
     child.on("error", (err) => { clearTimeout(killer); reject(err); });
     child.on("close", (code) => {
       clearTimeout(killer);
-      if (killedByTimeout) return reject(new Error("wa:send:groups timeout (240s), árbol de procesos matado"));
       if (stdout.startsWith(WA_SEND_RESULT_PREFIX)) {
         try {
           parsedResult = JSON.parse(stdout.slice(WA_SEND_RESULT_PREFIX.length));
@@ -1262,6 +1263,15 @@ export async function doSendAlertToGroups(groupIds, text, launch = spawn) {
           // ignore trailing malformed marker
         }
       }
+      // Lo que pudo salir no se reintenta, acabe como acabe el proceso hijo
+      const results = parsedResult?.results || [];
+      if (results.length && results.every((r) => r.status !== "failed")) return resolve(parsedResult);
+      const targets = String(ids || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!parsedResult && targets.length && targets.every((g) => started.has(g))) {
+        console.error(`envío interrumpido tras iniciarse (código ${code}): queda sin confirmar`);
+        return resolve({ results: targets.map((groupId) => ({ groupId, status: "unconfirmed", verified: false })) });
+      }
+      if (killedByTimeout) return reject(new Error("wa:send:groups timeout (480s), árbol de procesos matado"));
       if (code === 0) resolve(parsedResult || { results: [] });
       else {
         const err = new Error(stderr || `wa:send:groups exit ${code}`);

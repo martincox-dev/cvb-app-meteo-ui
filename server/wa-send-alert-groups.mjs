@@ -112,11 +112,14 @@ client.on("ready", async () => {
   const results = [];
   try {
     for (const groupId of GROUP_IDS) {
+      // A partir de aquí puede haber salido: si el proceso muere, el padre no reintenta.
+      console.log(`WA_SEND_STARTED ${groupId}`);
       const result = await sendAndVerify(client, groupId, MESSAGE);
       results.push(result);
       console.log("WA", result.status, "verificado=" + result.verified, "ack=" + result.ack);
     }
-    await client.destroy();
+    // Un cierre que falla o se cuelga no puede perder el resultado del envío
+    await Promise.race([client.destroy().catch(() => {}), new Promise((r) => setTimeout(r, 15000))]);
     console.log(`WA_SEND_RESULT ${JSON.stringify({ results })}`);
     const failed = results.filter((r) => r.status === "failed");
     if (failed.length) {
