@@ -2,7 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createWatchdog } from "../server/health-watchdog.mjs";
 process.env.RUNTIME_TEST_MODE = "1";
-const { deliveryChecks, sourceResult } = await import("../server/runtime.mjs");
+const { deliveryChecks, sourceResult, doSendAlertToGroups } = await import("../server/runtime.mjs");
+import { EventEmitter } from "node:events";
+
+test("Conserva el resultado del hijo aunque el marcador llegue en dos fragmentos", async () => {
+  for (const status of ["confirmed", "unconfirmed"]) {
+    const result = { results: [{ groupId: "test", status }] };
+    const received = await doSendAlertToGroups("test", "test", () => {
+      const child = Object.assign(new EventEmitter(), {stdout:new EventEmitter(),stderr:new EventEmitter()});
+      queueMicrotask(() => {
+        child.stdout.emit("data", "WA_SEND_");
+        child.stdout.emit("data", "RESULT " + JSON.stringify(result) + "\n");
+        child.emit("close", 0);
+      });
+      return child;
+    });
+    assert.deepEqual(received, result);
+  }
+});
 
 test("La supervisión externa no usa el teléfono ni declara avisado el fallo", async () => {
   const data = new Map();

@@ -1206,7 +1206,7 @@ function sendAlertToGroups(groupIds, text) {
   return job;
 }
 
-async function doSendAlertToGroups(groupIds, text) {
+export async function doSendAlertToGroups(groupIds, text, launch = spawn) {
   const ids = Array.isArray(groupIds) ? groupIds.join(",") : groupIds;
   const env = {
     ...process.env,
@@ -1214,11 +1214,11 @@ async function doSendAlertToGroups(groupIds, text) {
     WA_GROUP_IDS: ids,
     WA_ALERT_MESSAGE: text,
   };
-  await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let parsedResult = null;
     let stdout = "";
     // detached => own process group, so the timeout kill reaches Chromium too
-    const child = spawn("npm", ["run", "wa:send:groups"], {
+    const child = launch("npm", ["run", "wa:send:groups"], {
       cwd: root,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -1369,7 +1369,8 @@ async function autoDispatchAemetAlertsToGroups() {
           if (status === "failed") {
             throw new Error(groupResult?.error || `envío fallido a ${groupId}`);
           }
-          LAST_AUTO_DISPATCH.sent += 1;
+          if (status === "confirmed") LAST_AUTO_DISPATCH.sent += 1;
+          else LAST_AUTO_DISPATCH.unconfirmed = (LAST_AUTO_DISPATCH.unconfirmed || 0) + 1;
           for (const k of keys) {
             SENT_ALERT_KEYS.add(k.dispatchKey);
             if (db) {
@@ -1928,7 +1929,7 @@ ${qrString
           let lastDbSend = null;
           if (db) {
             try {
-              const r = await db.execute("SELECT MAX(sent_at) AS t FROM alert_dispatches");
+              const r = await db.execute("SELECT MAX(sent_at) AS t FROM alert_dispatch_targets WHERE status='confirmed'");
               const t = Number(r.rows?.[0]?.t || 0);
               if (t) lastDbSend = new Date(t).toISOString();
             } catch { /* table may not exist yet */ }
@@ -1938,7 +1939,8 @@ ${qrString
             `último ciclo: ${LAST_AUTO_DISPATCH.at || "aún no ejecutado"}`,
             `alertas vistas: ${LAST_AUTO_DISPATCH.alerts_seen}`,
             `enviadas en ese ciclo: ${LAST_AUTO_DISPATCH.sent}`,
-            `último envío registrado: ${lastDbSend || "ninguno"}`,
+            `sin confirmar: ${LAST_AUTO_DISPATCH.unconfirmed || 0}`,
+            `último envío confirmado: ${lastDbSend || "ninguno"}`,
           ];
           if (LAST_AUTO_DISPATCH.error) parts.push(`error: ${LAST_AUTO_DISPATCH.error}`);
           return { name: "alert_dispatch", ok: WA_AUTO_SEND_ENABLED && !LAST_AUTO_DISPATCH.error, detail: parts.join(" · ") };
