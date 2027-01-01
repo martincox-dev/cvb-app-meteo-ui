@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { readFile, writeFile, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -319,7 +320,7 @@ function parseCapXmlToAlerts(xml) {
   return alerts;
 }
 
-async function fetchAemetAlertsFromRssCap(filtered = true) {
+async function fetchAemetAlertsFromRssCap(filtered = true, health = {}) {
   const allAlerts = [];
   for (const rssUrl of AEMET_RSS_FEEDS) {
     try {
@@ -327,12 +328,16 @@ async function fetchAemetAlertsFromRssCap(filtered = true) {
       const tarLink = getTag(rss, "link").includes(".tar.gz")
         ? getTag(rss, "link")
         : ((rss.match(/<link>(https?:\/\/[^<]+\.tar\.gz)<\/link>/i) || [])[1] || "");
-      if (!tarLink) continue;
+      if (!tarLink) {
+        if (/<channel\b/i.test(rss) && /<\/rss>/i.test(rss) && !/<item\b/i.test(rss)) health.rss = true;
+        continue;
+      }
       const resp = await fetch(tarLink, { signal: AbortSignal.timeout(10000) });
       if (!resp.ok) continue;
       const gzBuf = Buffer.from(await resp.arrayBuffer());
       const files = parseTarFromGzipBuffer(gzBuf).filter((f) => f.name.toLowerCase().endsWith(".xml"));
       for (const f of files) allAlerts.push(...parseCapXmlToAlerts(f.content));
+      if (files.some(f => /<alert\b/i.test(f.content))) health.rss = true;
     } catch {
       // ignore per feed and continue
     }
@@ -404,18 +409,20 @@ async function sendWhatsAppText({ to, text }) {
   return data;
 }
 
-async function fetchAemetAlerts() {
+async function fetchAemetAlerts(health = {}) {
   // Official opendata API. Area 77 = Comunitat Valenciana; "datos" is a plain
   // tar of the same CAP XMLs the RSS feeds carry, so both paths share one parser.
   if (!AEMET_API_KEY) return [];
   try {
     const idx = await fetchJson("https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/77", { headers: { api_key: AEMET_API_KEY } });
+    if (Number(idx?.estado) === 404) health.api = true;
     if (!idx?.datos) return [];
     const resp = await fetch(idx.datos, { signal: AbortSignal.timeout(10000) });
     if (!resp.ok) return [];
     const buf = Buffer.from(await resp.arrayBuffer());
     const files = parseTarFromGzipBuffer(buf).filter((f) => f.name.toLowerCase().endsWith(".xml"));
     const alerts = files.flatMap((f) => parseCapXmlToAlerts(f.content));
+    if (files.some(f => /<alert\b/i.test(f.content))) health.api = true;
     return alerts.filter((a) => isInTargetAemetZone(a)).map((a) => ({ ...a, source: "AEMET API" }));
   } catch {
     return [];
@@ -1302,11 +1309,14 @@ async function sendAlertToConfiguredGroups(text) {
   await sendAlertToGroups(WA_GROUP_IDS, text);
 }
 
+let sourceHealth = null;
 async function autoDispatchAemetAlertsToGroups() {
   if (!WA_AUTO_SEND_ENABLED || AUTO_SEND_RUNNING) return;
   AUTO_SEND_RUNNING = true;
   try {
-    const [apiAlerts, rssAlerts] = await Promise.all([fetchAemetAlerts(), fetchAemetAlertsFromRssCap()]);
+    const health = { api: false, rss: false };
+    const [apiAlerts, rssAlerts] = await Promise.all([fetchAemetAlerts(health), fetchAemetAlertsFromRssCap(true, health)]);
+    sourceHealth = health;
     // Merge both sources and dedupe by fingerprint — they carry the same CAP avisos
     const byFp = new Map();
     for (const a of [...apiAlerts, ...rssAlerts]) {
@@ -1355,7 +1365,7 @@ async function autoDispatchAemetAlertsToGroups() {
           const groupResult = Array.isArray(sendResult?.results)
             ? sendResult.results.find((r) => String(r.groupId || "") === groupId)
             : null;
-          const status = String(groupResult?.status || "confirmed");
+          const status = String(groupResult?.status || "unconfirmed");
           if (status === "failed") {
             throw new Error(groupResult?.error || `envío fallido a ${groupId}`);
           }
@@ -1832,6 +1842,22 @@ ${qrString
       });
     }
 
+    if (url.pathname === "/api/health/alerts") {
+      res.setHeader("Cache-Control", "no-store");
+      const snap = healthWatchdog?.getSnapshot();
+      const failed = Object.entries(snap?.checks || {}).filter(([, v]) => v.ok === false);
+      return json(res, 200, {
+        startedAt: PROCESS_STARTED_AT, configured: splitGroupIds().length > 0, checkedAt: Date.now(), lastRun: snap?.lastRun || null,
+        lastCycle: LAST_AUTO_DISPATCH.at, enabled: WA_AUTO_SEND_ENABLED,
+        sessionPresent: existsSync(join(WA_DATA_DIR, `session-${WA_CLIENT_ID}`)),
+        sources: sourceHealth,
+        incidents: failed.map(([key, v]) => ({
+          type: key.split(":")[0], failures: v.fails,
+          // Referencia opaca: permite a la central distinguir un fallo nuevo de uno ya avisado
+          ref: createHash("sha256").update(key).digest("hex").slice(0, 10),
+        })),
+      });
+    }
     if (url.pathname === "/api/status") {
       const checks = await Promise.all([
         // AVAMET
@@ -1881,15 +1907,15 @@ ${qrString
         }),
         // Vigilante de salud (avisos al móvil del dueño)
         Promise.resolve((() => {
-          if (!HEALTH_ALERTS_ENABLED) return { name: "health_watchdog", ok: true, detail: "desactivado (HEALTH_ALERTS_ENABLED=false)" };
+          if (!HEALTH_ALERTS_ENABLED) return { name: "health_watchdog", ok: false, detail: "desactivado (HEALTH_ALERTS_ENABLED=false)" };
           if (!healthWatchdog) return { name: "health_watchdog", ok: false, detail: "no iniciado" };
           const snap = healthWatchdog.getSnapshot();
           if (!snap.lastRun) return { name: "health_watchdog", ok: true, detail: "esperando la primera pasada" };
-          const failing = Object.entries(snap.checks).filter(([, v]) => v.ok === false).map(([k, v]) => `${k}${v.alerted ? " (avisado)" : ""}`);
-          const dest = HEALTH_ALERT_TO ? `aviso a …${HEALTH_ALERT_TO.slice(-3)}` : "SIN DESTINO de aviso";
+          const failing = Object.entries(snap.checks).filter(([, v]) => v.ok === false).map(([k, v]) => `${k.split(":")[0]}`);
+          const dest = "supervisión externa";
           return {
             name: "health_watchdog",
-            ok: failing.length === 0 && Boolean(HEALTH_ALERT_TO),
+            ok: failing.length === 0,
             detail: `última pasada hace ${Math.round((Date.now() - snap.lastRun) / 60000)} min · ${dest} · ${failing.length ? `fallando: ${failing.join(", ")}` : "todo OK"}`,
           };
         })()),
@@ -1999,16 +2025,8 @@ function buildHealthChecks() {
   });
 
   checks.push({
-    name: "aemet_rss",
-    label: "Feed RSS de avisos de AEMET",
-    run: async () => {
-      try {
-        const xml = await fetchText(AEMET_RSS_FEEDS[0]);
-        return xml.includes("<rss") ? { ok: true, detail: "OK" } : { ok: false, detail: "respuesta sin formato RSS" };
-      } catch (e) {
-        return { ok: false, detail: String(e?.message || e).slice(0, 120) };
-      }
-    },
+    name: "aemet_sources", label: "Fuentes de avisos AEMET",
+    run: () => sourceResult(sourceHealth),
   });
 
   // Ojo: si este token falla, el propio aviso no puede enviarse (mismo canal).
@@ -2050,8 +2068,8 @@ function buildHealthChecks() {
     name: "dispatcher",
     label: "Envío automático de avisos",
     run: async () => {
-      if (!WA_AUTO_SEND_ENABLED) return { ok: true, detail: "desactivado por configuración" };
       if (Date.now() - PROCESS_STARTED_AT < 10 * 60 * 1000) return { ok: null, detail: "arrancando" };
+      if (!WA_AUTO_SEND_ENABLED || !splitGroupIds().length) return { ok: false, detail: "envío desactivado o sin grupos" };
       const last = LAST_AUTO_DISPATCH.at ? Date.parse(LAST_AUTO_DISPATCH.at) : 0;
       const staleMs = Date.now() - last;
       // Un envío largo puede retrasar el ciclo hasta ~11 min; margen holgado
@@ -2064,6 +2082,27 @@ function buildHealthChecks() {
 
   checks.push(aemetDeadlineCheck({ deadline: AEMET_KEY_DEADLINE }));
   return checks;
+}
+
+export function sourceResult(health) {
+  const ok = health ? Boolean(health.api || health.rss) : null;
+  return { ok, detail: ok === null ? "sin ciclo" : ok ? "OK" : "Sin datos válidos de OpenData ni RSS/CAP" };
+}
+
+export function deliveryChecks(rows, now = Date.now()) {
+  return rows.flatMap(row => {
+    const expires = Date.parse(row.valid_to);
+    if (expires <= now || (row.status === "enviado" && !row.uncertain)) return [];
+    if (!row.uncertain && !row.groups_exhausted && row.status !== "agotado" &&
+        now - row.first_seen < 15 * 60000) return [];
+    const reason = row.uncertain ? "sin confirmar" : row.groups_exhausted ? "intentos agotados" : row.status;
+    return [{
+      name: "delivery:" + row.alert_key,
+      label: "Entrega de aviso al grupo",
+      opts: { failThreshold: 1, repeatEveryMs: Infinity },
+      run: () => ({ ok: false, detail: [row.phenomenon, row.area, row.valid_from, reason].join(" · ") }),
+    }];
+  });
 }
 
 async function notifyOwner(digest) {
@@ -2085,12 +2124,26 @@ function startHealthWatchdog() {
     console.log("Vigilante de salud desactivado (HEALTH_ALERTS_ENABLED=false)");
     return;
   }
-  healthWatchdog = createWatchdog({ checks: buildHealthChecks(), notify: notifyOwner, store: healthStore });
+  const fixed = buildHealthChecks();
+  for (const check of fixed) check.opts = { ...check.opts, repeatEveryMs: Infinity };
+  healthWatchdog = createWatchdog({ checks: async () => {
+    if (!db) return [...fixed, {name:"bunnydb",label:"BunnyDB",run:()=>({ok:false,detail:"Sin conexión configurada"})}];
+    try {
+      const { rows } = await db.execute(`SELECT a.*, EXISTS (
+        SELECT 1 FROM alert_dispatch_targets t WHERE t.alert_key=a.alert_key AND t.status!='confirmed'
+      ) AS uncertain FROM alert_activity a WHERE a.last_seen >= ${Date.now()-SAMPLE_RETENTION_MS}
+      AND (a.status!='enviado' OR uncertain)`);
+      return [...deliveryChecks(rows), ...fixed];
+    } catch (err) {
+      console.error("No se pudo comprobar el despacho", err.code);
+      return [...fixed, {name:"delivery_query",label:"Registro de entregas",run:()=>({ok:false,detail:"Consulta fallida"})}];
+    }
+  }, notify: null, store: healthStore });
   const tick = () => healthWatchdog.runOnce().catch((e) => console.error("health-watchdog error:", e?.message || e));
   setTimeout(tick, 2 * 60 * 1000); // margen tras arrancar
   setInterval(tick, HEALTH_CHECK_INTERVAL_MS);
   console.log(
-    `Vigilante de salud activo (cada ${HEALTH_CHECK_INTERVAL_MS / 60000} min, aviso a ${HEALTH_ALERT_TO ? `…${HEALTH_ALERT_TO.slice(-3)}` : "SIN DESTINO CONFIGURADO"})`
+    `Vigilante de salud activo (cada ${HEALTH_CHECK_INTERVAL_MS / 60000} min, supervisión externa)`
   );
 }
 
@@ -2135,4 +2188,5 @@ export {
   alertHourRange,
   formatMadridDateTime,
   buildHealthChecks,
+  notifyOwner,
 };

@@ -208,7 +208,7 @@ export function createWatchdog({ checks, notify, store, now = () => Date.now(), 
 
     const items = [];
     const nextSnapshot = {};
-    for (const check of checks) {
+    for (const check of typeof checks === "function" ? await checks() : checks) {
       let result;
       try {
         result = await check.run();
@@ -216,8 +216,16 @@ export function createWatchdog({ checks, notify, store, now = () => Date.now(), 
         result = { ok: false, detail: `error al comprobar: ${err?.message || err}` };
       }
       const prev = await store.load(check.name);
+      if (notify === null) {
+        // La central registra y notifica el incidente desde fuera del portal.
+        const { state } = nextState(prev, result, t, check.opts);
+        state.alertedAt = null;
+        nextSnapshot[check.name] = { ok: result.ok ?? (state.status === "fail" ? false : null), fails: state.fails, alerted: false };
+        await store.save(check.name, state, result.detail);
+        continue;
+      }
       const { state, action } = nextState(prev, result, t, check.opts);
-      nextSnapshot[check.name] = { ok: result.ok, detail: result.detail, fails: state.fails, alerted: Boolean(state.alertedAt) };
+      nextSnapshot[check.name] = { ok: result.ok, detail: result.detail, fails: state.fails, alerted: Boolean(prev?.alertedAt && state.alertedAt) };
       if (action) {
         items.push({ action, check, result, since: state.since, state, prevAlertedAt: prev?.alertedAt ?? null });
       } else {
@@ -240,6 +248,7 @@ export function createWatchdog({ checks, notify, store, now = () => Date.now(), 
 
     try {
       await notify(buildDigest(items));
+      for (const it of items) nextSnapshot[it.check.name].alerted = Boolean(it.state.alertedAt);
       sentToday.count += 1;
       for (const it of items) await store.save(it.check.name, it.state, it.result.detail);
       return { sent: true, items: items.length };

@@ -116,6 +116,7 @@ client.on("ready", async () => {
       // - sendMessage devuelve Message vacío con id=undefined aunque el
       //   mensaje SÍ sale (incidente 2026-07-18, wweb.js 1.34 vs WA Web actual)
       // Éxito = verificar en el propio chat que nuestro mensaje está ahí.
+      const started = Math.floor(Date.now() / 1000);
       let sent = null;
       let sendError = null;
       try {
@@ -125,7 +126,7 @@ client.on("ready", async () => {
       }
       let messageId = sent?.id?._serialized || null;
       let ack = sent?.ack ?? 0;
-      let verified = Boolean(messageId);
+      let verified = Boolean(messageId && ack >= 1);
       // Igualdad sobre texto normalizado: inmune a \r\n y espacios fantasma que
       // WhatsApp pueda introducir, pero SIN relajar a prefijos/fragmentos — un
       // aviso anterior en el historial nunca debe verificar un envío nuevo.
@@ -136,9 +137,13 @@ client.on("ready", async () => {
         try {
           const chat = await client.getChatById(groupId);
           const recent = await chat.fetchMessages({ limit: 10 });
-          const hit = recent.find((m) => m.fromMe && normText(m.body) === targetText);
+          // Margen amplio: un desfase de reloj no puede ocultar el mensaje recién
+          // enviado, porque se reintentaría y llegaría repetido al grupo.
+          const hit = recent.find((m) => m.fromMe && m.timestamp >= started - 600 &&
+            (!messageId || m.id?._serialized === messageId) && normText(m.body) === targetText);
           if (hit) {
-            verified = true;
+            verified = hit.ack >= 1;
+            sendError = null; // Ya aparece en el chat. No repetir si falta ACK.
             messageId = hit.id?._serialized || messageId;
             ack = hit.ack ?? ack;
           }
